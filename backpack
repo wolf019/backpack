@@ -10,28 +10,90 @@
 #   backpack                  # keep awake (lid may be closed) until you kill it
 #   sudo -v && backpack &     # ...in the background; then  fg  /  kill %1  to stop
 #   backpack -t 3600          # ...for one hour, then restore automatically
+#   backpack -g               # ...with a thermal + low-battery auto-pause guard
+#   backpack off              # clear a stuck flag (e.g. after a kill -9); one-shot
+#
+# Flags:
+#   -t SECONDS         stay awake this long, then restore and exit
+#   -g, --guard        pause (let the Mac sleep to recover) when it runs hot or
+#                      the battery falls to/below the cutoff; re-arm on recovery
+#   --min-battery N    guard cutoff percent on battery power (default 20)
+#   -h, --help         this help
 #
 # It restores normal sleep whenever it exits: Ctrl-C, kill, terminal close, or
 # timeout. It needs sudo once to set the flag, and keeps that authorization warm
 # so it can clean up without a second prompt. A reboot also resets the flag.
 #
-# You start it, you kill it — same responsibility model as caffeinate. There is
-# NO thermal/battery guard by design: lid-closed on battery in a sealed bag runs
-# HOT and drains fast, so don't leave it running unattended for long.
+# You start it, you kill it — same responsibility model as caffeinate. Without
+# -g there is NO thermal/battery guard: lid-closed on battery in a sealed bag
+# runs HOT and drains fast, so either pass -g or don't leave it unattended.
 
 set -uo pipefail
 
 TIMEOUT=0
-case "${1:-}" in
-  -t)        TIMEOUT="${2:-0}" ;;
-  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
-  "")        ;;
-  *)         echo "usage: backpack [-t seconds]   (see: backpack -h)" >&2; exit 2 ;;
-esac
-
-[ "$(uname -s)" = "Darwin" ] || { echo "backpack: macOS only" >&2; exit 1; }
-
+GUARD=0
+MIN_BATTERY="${BACKPACK_MIN_BATTERY:-20}"
+POLL=30
+STATE_DIR="${BACKPACK_STATE_DIR:-$HOME/.local/state/backpack}"
+THERMAL_BIN="$STATE_DIR/thermalstate"
+THERMAL_MODE="off"
 SLEEP_PID=""
+
+show_help() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
+die()       { echo "backpack: $*" >&2; exit 1; }
+need_mac()  { [ "$(uname -s)" = "Darwin" ] || die "macOS only"; }
+
+# ---- one-shot escape hatch: clear a stuck flag -------------------------------
+if [ "${1:-}" = "off" ]; then
+  need_mac
+  echo "backpack: clearing SleepDisabled (sudo)…"
+  sudo pmset -a disablesleep 0 || die "failed to clear the flag"
+  echo "backpack: normal sleep restored."
+  exit 0
+fi
+
+# ---- arg parsing ------------------------------------------------------------
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t)              TIMEOUT="${2:-0}"; shift 2 ;;
+    -g|--guard)      GUARD=1; POLL=15; shift ;;
+    --min-battery)   MIN_BATTERY="${2:-20}"; shift 2 ;;
+    -h|--help)       show_help; exit 0 ;;
+    *)               echo "usage: backpack [-t seconds] [-g] [--min-battery N] | off   (backpack -h)" >&2; exit 2 ;;
+  esac
+done
+
+need_mac
+
+# ---- guard sensors ----------------------------------------------------------
+battery_pct() { pmset -g batt 2>/dev/null | grep -Eo '[0-9]+%' | head -1 | tr -d '%'; }
+on_ac()       { pmset -g batt 2>/dev/null | grep -qi "AC Power"; }   # 0 = on AC
+
+ensure_thermal() {
+  mkdir -p "$STATE_DIR"
+  if [ -x "$THERMAL_BIN" ]; then THERMAL_MODE=bin; return; fi
+  if command -v swiftc >/dev/null 2>&1; then
+    printf 'import Foundation\nprint(ProcessInfo.processInfo.thermalState.rawValue)\n' > "$STATE_DIR/thermal.swift"
+    if swiftc -O "$STATE_DIR/thermal.swift" -o "$THERMAL_BIN" 2>/dev/null; then THERMAL_MODE=bin; return; fi
+  fi
+  command -v notifyutil >/dev/null 2>&1 && { THERMAL_MODE=notify; return; }
+  THERMAL_MODE=off
+}
+
+# 0 nominal, 1 fair, 2 serious, 3 critical
+thermal_level() {
+  case "$THERMAL_MODE" in
+    bin)    "$THERMAL_BIN" 2>/dev/null || echo 0 ;;
+    notify) local v; v="$(notifyutil -g com.apple.system.thermalpressurelevel 2>/dev/null | awk '{print $2}')"
+            if [ -n "$v" ] && [ "$v" -ge 1 ] 2>/dev/null; then echo 2; else echo 0; fi ;;
+    *)      echo 0 ;;
+  esac
+}
+thermal_label() { case "$1" in 0) echo nominal;; 1) echo fair;; 2) echo serious;; 3) echo critical;; *) echo "?";; esac; }
+
+set_flag() { sudo -n pmset -a disablesleep "$1" 2>/dev/null || sudo pmset -a disablesleep "$1"; }
+
+# ---- lifecycle --------------------------------------------------------------
 restore() {
   trap - INT TERM HUP EXIT
   [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
@@ -43,26 +105,55 @@ restore() {
   exit 0
 }
 
+[ "$GUARD" = 1 ] && ensure_thermal
+
 echo "backpack: enabling lid-closed wake (sudo)…"
-sudo -v || { echo "backpack: sudo required" >&2; exit 1; }
-sudo pmset -a disablesleep 1 || { echo "backpack: failed to set the flag" >&2; exit 1; }
+sudo -v || die "sudo required"
+sudo pmset -a disablesleep 1 || die "failed to set the flag"
 trap restore INT TERM HUP EXIT
-if [ "$TIMEOUT" -gt 0 ]; then
-  echo "backpack: ON for ${TIMEOUT}s — lid can be closed. (Ctrl-C / kill to stop early.)"
+
+msg="backpack: ON — lid can be closed."
+[ "$TIMEOUT" -gt 0 ] && msg="$msg for ${TIMEOUT}s,"
+if [ "$GUARD" = 1 ]; then
+  msg="$msg guard on (pause if hot or battery ≤${MIN_BATTERY}%, thermal=$THERMAL_MODE)."
 else
-  echo "backpack: ON — lid can be closed. Kill me (Ctrl-C / kill %1) to restore."
+  msg="$msg no guard — kill me (Ctrl-C / kill %1) to restore."
 fi
+echo "$msg"
 
 # Block until killed (or timeout), keeping the sudo timestamp warm so restore
 # never has to prompt. `sleep & wait` lets a signal interrupt us immediately.
+# When guarding, the guard toggles the flag; a pause with the lid shut lets the
+# Mac sleep (freezing this loop) and it re-arms once you reopen it and it's cool.
+state="awake"   # awake | paused
+hot=0
 elapsed=0
 while true; do
   sudo -n -v 2>/dev/null || true
-  step=30
+
+  if [ "$GUARD" = 1 ]; then
+    t="$(thermal_level)"
+    if   [ "$t" -ge 2 ] 2>/dev/null; then hot=1
+    elif [ "$t" -le 0 ] 2>/dev/null; then hot=0; fi   # hysteresis: resume only at nominal
+    pct="$(battery_pct)"; [ -z "$pct" ] && pct=100
+    reason=""
+    [ "$hot" = 1 ] && reason="running hot (thermal=$(thermal_label "$t"))"
+    if ! on_ac && [ "$pct" -le "$MIN_BATTERY" ] 2>/dev/null; then reason="battery ${pct}% ≤ ${MIN_BATTERY}%"; fi
+
+    if [ -n "$reason" ] && [ "$state" = awake ]; then
+      echo "backpack: PAUSED ($reason) — letting the Mac sleep to recover."
+      set_flag 0; state=paused
+    elif [ -z "$reason" ] && [ "$state" = paused ]; then
+      echo "backpack: resumed — holding awake again."
+      set_flag 1; state=awake
+    fi
+  fi
+
+  step="$POLL"
   if [ "$TIMEOUT" -gt 0 ]; then
     remaining=$((TIMEOUT - elapsed))
     [ "$remaining" -le 0 ] && break
-    [ "$remaining" -lt 30 ] && step="$remaining"
+    [ "$remaining" -lt "$step" ] && step="$remaining"
   fi
   sleep "$step" & SLEEP_PID=$!
   wait "$SLEEP_PID"
