@@ -1,0 +1,72 @@
+#!/bin/bash
+# backpack — like `caffeinate`, but for the CLOSED LID.
+#
+# `caffeinate` holds IOKit power assertions, which by Apple's design CANNOT stop
+# the Mac sleeping when you close the lid on battery. backpack flips the one flag
+# that can: IOPMrootDomain's "SleepDisabled" (via `pmset -a disablesleep`) — so
+# the Mac keeps working, lid shut, in your bag. Use it like caffeinate: run it,
+# background it, kill it.
+#
+#   backpack                  # keep awake (lid may be closed) until you kill it
+#   sudo -v && backpack &     # ...in the background; then  fg  /  kill %1  to stop
+#   backpack -t 3600          # ...for one hour, then restore automatically
+#
+# It restores normal sleep whenever it exits: Ctrl-C, kill, terminal close, or
+# timeout. It needs sudo once to set the flag, and keeps that authorization warm
+# so it can clean up without a second prompt. A reboot also resets the flag.
+#
+# You start it, you kill it — same responsibility model as caffeinate. There is
+# NO thermal/battery guard by design: lid-closed on battery in a sealed bag runs
+# HOT and drains fast, so don't leave it running unattended for long.
+
+set -uo pipefail
+
+TIMEOUT=0
+case "${1:-}" in
+  -t)        TIMEOUT="${2:-0}" ;;
+  -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+  "")        ;;
+  *)         echo "usage: backpack [-t seconds]   (see: backpack -h)" >&2; exit 2 ;;
+esac
+
+[ "$(uname -s)" = "Darwin" ] || { echo "backpack: macOS only" >&2; exit 1; }
+
+SLEEP_PID=""
+restore() {
+  trap - INT TERM HUP EXIT
+  [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
+  if ! sudo -n pmset -a disablesleep 0 2>/dev/null; then
+    sudo pmset -a disablesleep 0 2>/dev/null \
+      || echo "backpack: could NOT restore — run:  sudo pmset -a disablesleep 0" >&2
+  fi
+  echo "backpack: normal sleep restored."
+  exit 0
+}
+
+echo "backpack: enabling lid-closed wake (sudo)…"
+sudo -v || { echo "backpack: sudo required" >&2; exit 1; }
+sudo pmset -a disablesleep 1 || { echo "backpack: failed to set the flag" >&2; exit 1; }
+trap restore INT TERM HUP EXIT
+if [ "$TIMEOUT" -gt 0 ]; then
+  echo "backpack: ON for ${TIMEOUT}s — lid can be closed. (Ctrl-C / kill to stop early.)"
+else
+  echo "backpack: ON — lid can be closed. Kill me (Ctrl-C / kill %1) to restore."
+fi
+
+# Block until killed (or timeout), keeping the sudo timestamp warm so restore
+# never has to prompt. `sleep & wait` lets a signal interrupt us immediately.
+elapsed=0
+while true; do
+  sudo -n -v 2>/dev/null || true
+  step=30
+  if [ "$TIMEOUT" -gt 0 ]; then
+    remaining=$((TIMEOUT - elapsed))
+    [ "$remaining" -le 0 ] && break
+    [ "$remaining" -lt 30 ] && step="$remaining"
+  fi
+  sleep "$step" & SLEEP_PID=$!
+  wait "$SLEEP_PID"
+  SLEEP_PID=""
+  elapsed=$((elapsed + step))
+done
+# timeout falls through to the EXIT trap -> restore
