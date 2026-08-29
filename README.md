@@ -37,10 +37,12 @@ ln -s "$PWD/backpack/backpack" /usr/local/bin/backpack
 
 ```sh
 backpack                  # keep awake (lid may be closed) until you kill it
-sudo -v && backpack &     # background it; then  fg  /  kill %1  to stop
+backpack &                # backgrounded — prompt-free after `backpack install`
+sudo -v && backpack &     # backgrounded without installing (auth up front)
 backpack -t 3600          # keep awake for one hour, then auto-restore
 backpack -g               # ...with a thermal + low-battery auto-pause guard
 backpack status           # show flag / thermal / battery (no sudo)
+backpack install          # one-time: prompt-free sudo for JUST this flag
 backpack off              # clear a stuck flag (e.g. after a kill -9); one-shot
 ```
 
@@ -49,9 +51,29 @@ backpack off              # clear a stuck flag (e.g. after a kill -9); one-shot
 | `-t SECONDS` | Stay awake this long, then restore and exit. |
 | `-g`, `--guard` | Pause (let the Mac sleep to recover) when it runs hot or the battery hits the cutoff; re-arm on recovery. |
 | `--min-battery N` | Guard cutoff percent on battery power (default `20`). |
-| `status` | Print current flag state, thermal level, and battery. No sudo. |
+| `status` | Print current flag, thermal level, battery, and whether the sudoers rule is installed. No sudo. |
+| `install` / `uninstall` | Add / remove a scoped `NOPASSWD` sudoers rule so `backpack &` needs no password. |
 | `off` | One-shot: clear the `SleepDisabled` flag and exit. |
-| `-h`, `--help` | Help. |
+| `-h`, `--help`, `help` | Help. |
+
+## Why `sudo -v && backpack &` (and how to drop it)
+
+Unlike `caffeinate`, backpack needs `sudo` (the flag is root-only). If you just
+run `backpack &`, the whole script — including its `sudo` — is backgrounded, and
+a background job can't read the terminal, so the password prompt has nowhere to
+go (`SIGTTIN` stops the job). `sudo -v` up front does the prompt in the
+foreground and caches your credentials; then `backpack &` finds them and never
+prompts.
+
+To skip the prefix entirely, run once:
+
+```sh
+backpack install     # writes /etc/sudoers.d/backpack, validated with visudo
+```
+
+It's scoped to exactly two commands — `pmset -a disablesleep 0` and `… 1` — for
+your user only. After that, plain `backpack &` works with no prompt. Remove it
+with `backpack uninstall`.
 
 It restores normal sleep on any clean exit — Ctrl-C, `kill`, terminal close, or
 timeout — and a reboot resets the flag too. It needs `sudo` once (the flag is

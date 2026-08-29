@@ -8,22 +8,29 @@
 # background it, kill it.
 #
 #   backpack                  # keep awake (lid may be closed) until you kill it
-#   sudo -v && backpack &     # ...in the background; then  fg  /  kill %1  to stop
+#   backpack &                # ...backgrounded (prompt-free after `backpack install`)
+#   sudo -v && backpack &     # ...backgrounded without installing (auth up front)
 #   backpack -t 3600          # ...for one hour, then restore automatically
 #   backpack -g               # ...with a thermal + low-battery auto-pause guard
 #   backpack status           # show flag / thermal / battery (no sudo)
+#   backpack install          # one-time: allow prompt-free sudo for JUST this flag
 #   backpack off              # clear a stuck flag (e.g. after a kill -9); one-shot
 #
-# Flags:
+# Flags & subcommands:
 #   -t SECONDS         stay awake this long, then restore and exit
 #   -g, --guard        pause (let the Mac sleep to recover) when it runs hot or
 #                      the battery falls to/below the cutoff; re-arm on recovery
 #   --min-battery N    guard cutoff percent on battery power (default 20)
-#   -h, --help         this help
+#   status             print flag / thermal / battery, then exit (no sudo)
+#   install            write a scoped NOPASSWD sudoers rule so `backpack &` needs
+#                      no password prompt; uninstall            remove that rule
+#   off                clear the flag and exit (one-shot)
+#   -h, --help, help   this help
 #
 # It restores normal sleep whenever it exits: Ctrl-C, kill, terminal close, or
-# timeout. It needs sudo once to set the flag, and keeps that authorization warm
-# so it can clean up without a second prompt. A reboot also resets the flag.
+# timeout. It needs sudo to set the flag; `backpack install` makes that prompt-
+# free, otherwise it keeps your sudo timestamp warm so it can restore without a
+# second prompt. A reboot also resets the flag.
 #
 # You start it, you kill it — same responsibility model as caffeinate. Without
 # -g there is NO thermal/battery guard: lid-closed on battery in a sealed bag
@@ -39,6 +46,7 @@ STATE_DIR="${BACKPACK_STATE_DIR:-$HOME/.local/state/backpack}"
 THERMAL_BIN="$STATE_DIR/thermalstate"
 THERMAL_MODE="off"
 SLEEP_PID=""
+SUDOERS_FILE="/etc/sudoers.d/backpack"
 
 # ---- helpers ----------------------------------------------------------------
 show_help() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
@@ -118,12 +126,43 @@ cmd_status() {
     *)   echo "backpack: ? flag unreadable (pmset failed)" ;;
   esac
   echo "  thermal: $(thermal_label "$t") ($t)   battery: ${pct:-?}%   source: $src"
+  local rule="no"; [ -e "$SUDOERS_FILE" ] && rule="yes ($SUDOERS_FILE)"
+  echo "  passwordless: $rule"
+  exit 0
+}
+
+# Write a NOPASSWD sudoers rule scoped to exactly the two commands backpack runs,
+# so plain `backpack &` never needs a password prompt. Validated before install.
+cmd_install() {
+  need_mac
+  local user tmp
+  user="$(id -un)"
+  tmp="$(mktemp -t backpack.sudoers)" || die "mktemp failed"
+  {
+    echo "# Installed by backpack — prompt-free toggling of the lid-close flag only."
+    echo "$user ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+  } > "$tmp"
+  if ! sudo visudo -cf "$tmp" >/dev/null 2>&1; then rm -f "$tmp"; die "sudoers validation failed (nothing changed)"; fi
+  sudo install -m 0440 -o root -g wheel "$tmp" "$SUDOERS_FILE" || { rm -f "$tmp"; die "could not write $SUDOERS_FILE"; }
+  rm -f "$tmp"
+  echo "backpack: installed $SUDOERS_FILE"
+  echo "  plain 'backpack &' now works with no sudo prompt. Undo: backpack uninstall"
+  exit 0
+}
+
+cmd_uninstall() {
+  need_mac
+  [ -e "$SUDOERS_FILE" ] || { echo "backpack: no rule installed ($SUDOERS_FILE absent)"; exit 0; }
+  sudo rm -f "$SUDOERS_FILE" || die "could not remove $SUDOERS_FILE"
+  echo "backpack: removed $SUDOERS_FILE — sudo prompt restored."
   exit 0
 }
 
 case "${1:-}" in
   off)             cmd_off ;;
   status)          cmd_status ;;
+  install)         cmd_install ;;
+  uninstall)       cmd_uninstall ;;
   help|-h|--help)  show_help; exit 0 ;;
 esac
 
@@ -134,16 +173,21 @@ while [ $# -gt 0 ]; do
     -g|--guard)    GUARD=1; POLL=15; shift ;;
     --min-battery) MIN_BATTERY="${2:-20}"; shift 2 ;;
     -h|--help)     show_help; exit 0 ;;
-    *)             echo "usage: backpack [-t seconds] [-g] [--min-battery N] | status | off   (backpack -h)" >&2; exit 2 ;;
+    *)             echo "usage: backpack [-t seconds] [-g] [--min-battery N] | status | install | off   (backpack -h)" >&2; exit 2 ;;
   esac
 done
 
 need_mac
 [ "$GUARD" = 1 ] && ensure_thermal
 
-echo "backpack: enabling lid-closed wake (sudo)…"
-sudo -v || die "sudo required"
-sudo pmset -a disablesleep 1 || die "failed to set the flag"
+echo "backpack: enabling lid-closed wake…"
+if ! sudo -n pmset -a disablesleep 1 2>/dev/null; then
+  # No passwordless rule and no warm sudo ticket — need an interactive prompt,
+  # which can't reach a backgrounded job. (Run `backpack install` to avoid this.)
+  echo "backpack: needs sudo — tip: 'backpack install' makes this prompt-free."
+  sudo -v || die "sudo required (foreground). See: backpack install"
+  sudo pmset -a disablesleep 1 || die "failed to set the flag"
+fi
 trap restore INT TERM HUP EXIT
 
 msg="backpack: ON — lid can be closed."
