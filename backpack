@@ -11,6 +11,7 @@
 #   sudo -v && backpack &     # ...in the background; then  fg  /  kill %1  to stop
 #   backpack -t 3600          # ...for one hour, then restore automatically
 #   backpack -g               # ...with a thermal + low-battery auto-pause guard
+#   backpack status           # show flag / thermal / battery (no sudo)
 #   backpack off              # clear a stuck flag (e.g. after a kill -9); one-shot
 #
 # Flags:
@@ -39,36 +40,23 @@ THERMAL_BIN="$STATE_DIR/thermalstate"
 THERMAL_MODE="off"
 SLEEP_PID=""
 
+# ---- helpers ----------------------------------------------------------------
 show_help() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 die()       { echo "backpack: $*" >&2; exit 1; }
 need_mac()  { [ "$(uname -s)" = "Darwin" ] || die "macOS only"; }
 
-# ---- one-shot escape hatch: clear a stuck flag -------------------------------
-if [ "${1:-}" = "off" ]; then
-  need_mac
-  echo "backpack: clearing SleepDisabled (sudo)…"
-  sudo pmset -a disablesleep 0 || die "failed to clear the flag"
-  echo "backpack: normal sleep restored."
-  exit 0
-fi
-
-# ---- arg parsing ------------------------------------------------------------
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -t)              TIMEOUT="${2:-0}"; shift 2 ;;
-    -g|--guard)      GUARD=1; POLL=15; shift ;;
-    --min-battery)   MIN_BATTERY="${2:-20}"; shift 2 ;;
-    -h|--help)       show_help; exit 0 ;;
-    *)               echo "usage: backpack [-t seconds] [-g] [--min-battery N] | off   (backpack -h)" >&2; exit 2 ;;
-  esac
-done
-
-need_mac
-
-# ---- guard sensors ----------------------------------------------------------
 battery_pct() { pmset -g batt 2>/dev/null | grep -Eo '[0-9]+%' | head -1 | tr -d '%'; }
 on_ac()       { pmset -g batt 2>/dev/null | grep -qi "AC Power"; }   # 0 = on AC
 
+# on | off | unknown.  A failed read is 'unknown', never a false 'off'.
+read_flag() {
+  local out val
+  out="$(pmset -g 2>/dev/null)" || { echo unknown; return; }
+  val="$(printf '%s\n' "$out" | awk 'tolower($0) ~ /sleepdisabled/ {print $NF; exit}')"
+  case "$val" in 1) echo on ;; ""|0) echo off ;; *) echo unknown ;; esac
+}
+
+# compile-once native reader (definitive ProcessInfo.thermalState); guard path
 ensure_thermal() {
   mkdir -p "$STATE_DIR"
   if [ -x "$THERMAL_BIN" ]; then THERMAL_MODE=bin; return; fi
@@ -78,6 +66,12 @@ ensure_thermal() {
   fi
   command -v notifyutil >/dev/null 2>&1 && { THERMAL_MODE=notify; return; }
   THERMAL_MODE=off
+}
+# lightweight thermal source for `status` — never compiles
+peek_thermal() {
+  if [ -x "$THERMAL_BIN" ]; then THERMAL_MODE=bin
+  elif command -v notifyutil >/dev/null 2>&1; then THERMAL_MODE=notify
+  else THERMAL_MODE=off; fi
 }
 
 # 0 nominal, 1 fair, 2 serious, 3 critical
@@ -93,7 +87,6 @@ thermal_label() { case "$1" in 0) echo nominal;; 1) echo fair;; 2) echo serious;
 
 set_flag() { sudo -n pmset -a disablesleep "$1" 2>/dev/null || sudo pmset -a disablesleep "$1"; }
 
-# ---- lifecycle --------------------------------------------------------------
 restore() {
   trap - INT TERM HUP EXIT
   [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null
@@ -105,6 +98,46 @@ restore() {
   exit 0
 }
 
+# ---- subcommands ------------------------------------------------------------
+cmd_off() {
+  need_mac
+  echo "backpack: clearing SleepDisabled (sudo)…"
+  sudo pmset -a disablesleep 0 || die "failed to clear the flag"
+  echo "backpack: normal sleep restored."
+  exit 0
+}
+
+cmd_status() {
+  need_mac; peek_thermal
+  local f t pct src
+  f="$(read_flag)"; t="$(thermal_level)"; pct="$(battery_pct)"
+  on_ac && src="AC" || src="Battery"
+  case "$f" in
+    on)  echo "backpack: ● ON  — lid-close sleep DISABLED" ;;
+    off) echo "backpack: ○ OFF — normal lid-close sleep" ;;
+    *)   echo "backpack: ? flag unreadable (pmset failed)" ;;
+  esac
+  echo "  thermal: $(thermal_label "$t") ($t)   battery: ${pct:-?}%   source: $src"
+  exit 0
+}
+
+case "${1:-}" in
+  off)    cmd_off ;;
+  status) cmd_status ;;
+esac
+
+# ---- arg parsing (run mode) -------------------------------------------------
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -t)            TIMEOUT="${2:-0}"; shift 2 ;;
+    -g|--guard)    GUARD=1; POLL=15; shift ;;
+    --min-battery) MIN_BATTERY="${2:-20}"; shift 2 ;;
+    -h|--help)     show_help; exit 0 ;;
+    *)             echo "usage: backpack [-t seconds] [-g] [--min-battery N] | status | off   (backpack -h)" >&2; exit 2 ;;
+  esac
+done
+
+need_mac
 [ "$GUARD" = 1 ] && ensure_thermal
 
 echo "backpack: enabling lid-closed wake (sudo)…"

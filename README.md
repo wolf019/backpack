@@ -40,14 +40,16 @@ backpack                  # keep awake (lid may be closed) until you kill it
 sudo -v && backpack &     # background it; then  fg  /  kill %1  to stop
 backpack -t 3600          # keep awake for one hour, then auto-restore
 backpack -g               # ...with a thermal + low-battery auto-pause guard
+backpack status           # show flag / thermal / battery (no sudo)
 backpack off              # clear a stuck flag (e.g. after a kill -9); one-shot
 ```
 
-| Flag | Meaning |
-|------|---------|
+| Flag / subcommand | Meaning |
+|-------------------|---------|
 | `-t SECONDS` | Stay awake this long, then restore and exit. |
 | `-g`, `--guard` | Pause (let the Mac sleep to recover) when it runs hot or the battery hits the cutoff; re-arm on recovery. |
 | `--min-battery N` | Guard cutoff percent on battery power (default `20`). |
+| `status` | Print current flag state, thermal level, and battery. No sudo. |
 | `off` | One-shot: clear the `SleepDisabled` flag and exit. |
 | `-h`, `--help` | Help. |
 
