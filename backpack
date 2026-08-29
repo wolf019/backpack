@@ -122,8 +122,9 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  off)    cmd_off ;;
-  status) cmd_status ;;
+  off)             cmd_off ;;
+  status)          cmd_status ;;
+  help|-h|--help)  show_help; exit 0 ;;
 esac
 
 # ---- arg parsing (run mode) -------------------------------------------------
